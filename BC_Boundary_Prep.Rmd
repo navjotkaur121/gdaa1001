@@ -1,0 +1,200 @@
+---
+title: "BC_Boundary_Prep"
+author: "Navjot Kaur"
+output: html_notebook
+---
+
+### Purpose
+
+This notebook builds the BC regional district boundary layer used in GDAA 1001 Project #2. It downloads nothing automatically. The source shapefile was downloaded manually and is not included in the repository. The notebook cleans the layer by performing ETL steps (same as done in Project #1) and saves it as an `.rds` file (`bc_regional_districts.rds`), which the Project #2 notebook downloads from GitHub.
+
+### Why a separate notebook
+
+In Project #1, I used the Statistics Canada boundary as a live service for the BC boundary: **"<https://geo.statcan.gc.ca/geo_wa/rest/services/2021/Cartographic_boundary_files/MapServer/4>"**
+
+For Project #2, I ran all my Project #1 code chunks again to save the BC Boundary layer as a `.rds` file, however, the service kept returning a **HTTP 504 Gateway Timeout** error. So, I downloaded the shapefile manually instead from the following link: [**https://www12.statcan.gc.ca/census-recensement/alternative_alternatif.cfm?l=eng&dispext=zip&teng=lcd_000b21a_e.zip&k=%20%20%20136594&loc=//www12.statcan.gc.ca/census-recensement/2021/geo/sip-pis/boundary-limites/files-fichiers/lcd_000b21a_e.zip**](https://www12.statcan.gc.ca/census-recensement/alternative_alternatif.cfm?l=eng&dispext=zip&teng=lcd_000b21a_e.zip&k=%20%20%20136594&loc=//www12.statcan.gc.ca/census-recensement/2021/geo/sip-pis/boundary-limites/files-fichiers/lcd_000b21a_e.zip){.uri}
+
+The above link directly downloads the 2021 **Cartographic** BC Boundary layer.
+
+**Following are the complete steps taken to reach to the above link:**
+
+1.  Go to the Statistics Canada 2021 Census Boundary Files page: [**https://www12.statcan.gc.ca/census-recensement/2021/geo/sip-pis/boundary-limites/index-eng.cfm**](https://www12.statcan.gc.ca/census-recensement/2021/geo/sip-pis/boundary-limites/index-eng.cfm){.uri}
+2.  Under "Census Year", select **2021**
+3.  Then, on 2021 Census - Boundary files page, under "Language" select **English**, for "Type" select **Cartographic Boundary Files (CBF)**, under "Administrative boundaries" select **Census divisions**, for "Format" select **Shapefile (.shp)**. Click "Continue".
+4.  Download the zip file (`lcd_000b21a_e.zip`) and unzip it into `data/lcd_000b21a_e/` in the project folder.
+
+Saving the cleaned result as an `.rds` file makes the Project #2 analysis reproducible without depending on the live service.
+
+### 0. Before I Start: Setting Up Packages
+
+```{r setup}
+# installing any packages I don't have yet (packages I already have are skipped)
+pkgs <- c("tidyverse", "here", "sf")
+
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) install.packages(missing_pkgs)
+
+library(tidyverse)    # readr, dplyr, stringr, ggplot2 and more
+library(here)         # project-relative file paths
+library(sf)           # vector spatial data
+```
+
+### 1. Reading the BC boundary layer
+
+A shapefile is made up of several files that must sit together in the same folder, so I first list the parts of the downloaded `lcd_000b21a_e` shapefile (`.shp, .shx, .dbf, .prj`). 
+
+```{r shapefile-parts}
+# the folder where the downloaded shapefile is kept
+bc_folder <- here("data", "lcd_000b21a_e")
+
+list.files(bc_folder, pattern = "^lcd_000b21a_e\\.")
+```
+
+I now read it with `st_read()`, which loads the census division boundaries for all of Canada before I filter to BC. 
+
+```{r read-boundary}
+# reading the BC boundary shapefile (all of Canada's census divisions)
+bc_boundary <- st_read(here("data", "lcd_000b21a_e", "lcd_000b21a_e.shp"))
+
+bc_boundary
+```
+
+As I only want to conduct my analysis for BC, I need a BC boundary layer to keep only earthquakes inside BC. Statistics Canada has boundaries of all Canada's provinces, so I use `filter(str_starts(CDUID, "59%"))` to keep only BC boundary. 59 is the province code in Statistics Canada's numbering system which I got from the following website in Table B: [**https://www.statcan.gc.ca/en/subjects/standard/sgc/2021/introduction**](https://www.statcan.gc.ca/en/subjects/standard/sgc/2021/introduction){.uri}.
+
+```{r}
+# keeping only the columns I need and filtering BC using code 59
+bc_boundary <- bc_boundary %>%
+  select(CDUID, CDNAME) %>%
+  filter(str_starts(CDUID, "59"))  # only asking to download BC boundary layer using code 59 (59 is the province code in Statistics Canada's numbering system)
+
+bc_boundary
+```
+
+### Section 1.3
+
+Before going further, I check that the filter worked: the total number of features, does every ID starts with '59', and that each regional district appears only once. I then plot the geometry to confirm the layer looks like BC.
+
+```{r boundary-layer-check}
+# how many features are there?
+nrow(bc_boundary)
+
+# do all districts start with 59?
+all(str_starts(bc_boundary$CDUID, "59"))
+
+# does each regional district appear once?
+n_distinct(bc_boundary$CDUID)
+
+# a quick look at the BC layer
+plot(st_geometry(bc_boundary))
+```
+
+The above checks confirm that the filter worked: every ID starts with 59, and each regional district appears once. The plot lets me have a quick look at the layer to confirm that it is BC.
+
+### 2. Boundary CRS and geometry checks
+
+The boundary layer gets the CRS and geometry check. The geometry type should be **MULTIPOLYGON** since regional districts are areas and many include islands.
+
+```{r check-boundary-crs-geometry}
+# the CRS of the boundary layer
+st_crs(bc_boundary)$epsg
+
+# the geometry type check for BC boundary layer
+unique(as.character(st_geometry_type(bc_boundary)))
+
+# are all geometries valid?
+all(st_is_valid(bc_boundary))
+
+# how many geometries are invalid?
+sum(!st_is_valid(bc_boundary))
+```
+
+The CRS of this file is `3347`, so I will have to project it to BC Albers using `st_transform`. Since all the geometries are valid in this layer, I do not need to repair any using `st_make_valid()` before using this layer.
+
+I now transform the BC boundary layer to BC Albers (EPSG 3005) which is the projected CRS for BC. I also rename Statistics Canada fields for better readability.
+
+```{r boundary-transform-crs}
+bc_regional_districts <- bc_boundary %>%
+  st_transform(3005) %>%   # BC Albers EPSG
+  rename(cd_uid = CDUID, regional_district = CDNAME)   # renaming Statistics Canada fields
+
+# check: the CRS is BC Albers now, and are all geometries still valid?
+st_crs(bc_regional_districts)$epsg
+all(st_is_valid(bc_regional_districts))
+
+bc_regional_districts
+```
+
+The check returned `TRUE` confirming that all geometries are valid and the CRS is 3005.
+
+The earthquake dataset was already joined to the BC boundary and clipped to BC in Project #1, and that cleaned .rds is the starting point for Project #2, so I do not clip it again. This is because the boundary layer built here is the same 2021 Statistics Canada cartographic boundary file as used in Project #1. The only difference is that it was downloaded manually as a shapefile because the live service was timing out.
+
+### 3. Saving the layer as .rds file
+
+```{r save-rds}
+# saving the final BC regional district boundaries as an RDS file
+saveRDS(bc_regional_districts, here("data", "bc_regional_districts.rds"))
+
+# checking if the file was saved
+file.exists(here("data", "bc_regional_districts.rds"))
+
+# checking file size in MB
+file.size(here("data", "bc_regional_districts.rds")) / 1000000
+```
+
+Since the file size is 39.1 MB which is larger than the 25 MB limit of Github, I reduce the file size by using `st_simplify` with parameters of `preserveTopology = TRUE` and `dTolerance` of 25 meters. 
+
+```{r simplify-geometry}
+bc_regional_districts_web <- bc_regional_districts %>%
+  st_simplify(preserveTopology = TRUE, dTolerance = 25) %>%
+  st_cast("MULTIPOLYGON")
+
+# check: the units of BC Albers are metres, so dTolerance = 25 means 25 m
+st_crs(bc_regional_districts)$units
+
+nrow(st_coordinates(bc_regional_districts_web))
+
+# check: simplifying shouldn't lose any regional districts
+nrow(bc_regional_districts_web) == nrow(bc_regional_districts)
+```
+
+The layer is already in BC Albers when simplified, so the tolerance is 25 metres, not 25 degrees, as also confirmed by the above check. The earthquakes were clipped to BC in Project #1 using the unsimplified boundary, so simplifying does not change which earthquakes are in the dataset. However, simplifying with a 25 m tolerance shifts the coastline slightly, so a few earthquakes right on the coast could fall just inside or outside the simplified layer when the two are used together. This is acceptable for the purpose of this analysis, but it is acknowledged here.
+
+Simplifying can create invalid geometries, so geometry check is needed again:  
+
+```{r check-geometry}
+# simplifying can create invalid geometries, so check
+all(st_is_valid(bc_regional_districts_web))
+sum(!st_is_valid(bc_regional_districts_web))
+```
+
+Since the above code returns `TRUE` and `0` invalid geometries, no repair is required. 
+
+Now I will save the file as `.rds` and read its size to confirm its below 25 MB limit:
+
+```{r save-final-rds}
+# saving the file as .rds
+saveRDS(bc_regional_districts_web, here("data", "bc_regional_districts_web.rds"))
+
+# reading file size in MB
+file.size(here("data", "bc_regional_districts_web.rds")) / 1000000
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
